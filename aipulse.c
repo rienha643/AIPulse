@@ -108,12 +108,19 @@ static void loadInventory(void) {
         WideCharToMultiByte(CP_UTF8,0,value,-1,cards[i].uuid,96,NULL,NULL);
     }
 }
+static int hoverTransparency=80;
+static void loadHoverTransparency(void) {
+    UINT value=GetPrivateProfileIntW(L"Settings",L"HoverTransparency",80,ini);
+    hoverTransparency=(value<=100 && value%10==0)?(int)value:80;
+}
+static BYTE hoverAlpha(void) { return (BYTE)((255*(100-hoverTransparency)+50)/100); }
 static void saveSettings(void) {
     RECT r; wchar_t buf[32]; GetWindowRect(window,&r);
     wsprintfW(buf,L"%d",r.left); WritePrivateProfileStringW(L"Position",L"X",buf,ini);
     wsprintfW(buf,L"%d",r.top); WritePrivateProfileStringW(L"Position",L"Y",buf,ini);
     wsprintfW(buf,L"%d",customPosition); WritePrivateProfileStringW(L"Position",L"Custom",buf,ini);
     wsprintfW(buf,L"%d",locked); WritePrivateProfileStringW(L"Settings",L"Locked",buf,ini);
+    wsprintfW(buf,L"%d",hoverTransparency); WritePrivateProfileStringW(L"Settings",L"HoverTransparency",buf,ini);
     wsprintfW(buf,L"%ld",interval); WritePrivateProfileStringW(L"Settings",L"Interval",buf,ini);
     wsprintfW(buf,L"%d",ramFields); WritePrivateProfileStringW(L"Display",L"RAM",buf,ini);
     for(unsigned int i=0;i<count;i++) {
@@ -326,8 +333,32 @@ static int restoreTaskbarStacking(void) {
     }
     return 0;
 }
+/* Use a click-through layer only while the pointer overlaps the taskbar. */
+static int yieldingToBar, menuOpen;
+static int pointerOverBarWidget(void) {
+    RECT widget,bar,overlap;
+    POINT p;
+    return locked && !dragging && !menuOpen && !(GetAsyncKeyState(VK_SHIFT)&0x8000)
+        && GetCursorPos(&p) && GetWindowRect(window,&widget)
+        && GetWindowRect(taskbar,&bar) && IntersectRect(&overlap,&widget,&bar)
+        && PtInRect(&overlap,p);
+}
 static void refreshVisibility(void) {
     int hide=atomicRead(&screenOff)||atomicRead(&sessionLocked)||atomicRead(&suspended)||shouldHide();
+    int yieldNow=!hide && pointerOverBarWidget();
+    if(yieldNow && !yieldingToBar && SetTimer(controller,2,80,NULL)) {
+        LONG style=GetWindowLongW(window,GWL_EXSTYLE);
+        SetWindowLongW(window,GWL_EXSTYLE,style|WS_EX_LAYERED|WS_EX_TRANSPARENT);
+        yieldingToBar=SetLayeredWindowAttributes(window,0,hoverAlpha(),LWA_ALPHA)?1:2;
+        InvalidateRect(window,NULL,FALSE);
+    } else if(!yieldNow && yieldingToBar) {
+        KillTimer(controller,2);
+        yieldingToBar=0;
+        LONG style=GetWindowLongW(window,GWL_EXSTYLE);
+        SetWindowLongW(window,GWL_EXSTYLE,style & ~(WS_EX_LAYERED|WS_EX_TRANSPARENT));
+        RedrawWindow(window,NULL,NULL,RDW_INVALIDATE|RDW_FRAME|RDW_ERASE);
+    }
+    if(yieldingToBar==2) hide=1; /* Fall back to hiding if layering failed. */
     if(InterlockedExchange(&hidden,hide)!=hide) {
         ShowWindow(window,hide?SW_HIDE:SW_SHOWNOACTIVATE);
         if(!hide) InvalidateRect(window,NULL,FALSE);
@@ -467,6 +498,16 @@ static void toggleStartup(void) {
     else { GetModuleFileNameW(NULL,path,MAX_PATH); swprintf(quoted,MAX_PATH+16,L"\"%ls\" --startup",path); RegSetValueExW(key,L"AIPulse",0,REG_SZ,(BYTE*)quoted,(lstrlenW(quoted)+1)*sizeof(wchar_t)); }
     RegCloseKey(key);
 }
+static HMENU transparencyMenu(void) {
+    HMENU sub=CreatePopupMenu();
+    for(int i=0;i<=10;i++) {
+        wchar_t label[40];
+        wsprintfW(label,L"%d%%%s",i*10,i==0?L" (불투명)":i==8?L" (기본값)":i==10?L" (완전 투명)":L"");
+        AppendMenuW(sub,MF_STRING,300+i,label);
+    }
+    CheckMenuRadioItem(sub,300,310,300+hoverTransparency/10,MF_BYCOMMAND);
+    return sub;
+}
 static void menu(void) {
     HMENU m=CreatePopupMenu(); POINT p; GetCursorPos(&p);
     AppendMenuW(m,MF_STRING|MF_DISABLED,0,L"AI Pulse");
@@ -484,6 +525,7 @@ static void menu(void) {
     AppendMenuW(m,MF_STRING,202,L"기본 표시로 복원");
     AppendMenuW(m,MF_SEPARATOR,0,NULL);
     AppendMenuW(m,MF_STRING| (locked?MF_CHECKED:0),1,L"위치 고정 (해제하면 드래그)");
+    AppendMenuW(m,MF_POPUP,(UINT_PTR)transparencyMenu(),L"마우스를 올렸을 때 투명도");
     AppendMenuW(m,MF_STRING,2,L"시계 왼쪽으로 위치 초기화");
     AppendMenuW(m,MF_SEPARATOR,0,NULL);
     AppendMenuW(m,MF_STRING|(interval==1000?MF_CHECKED:0),3,L"갱신: 1초");
@@ -507,7 +549,8 @@ static void menu(void) {
     if(result==200 || result==201) ramFields^=result==200?1:2;
     if(result==202) { for(unsigned int i=0;i<count;i++) gpuFields[i]=15; ramFields=3; }
     LeaveCriticalSection(&guard);
-    if(result>=100) { layout(); SetEvent(wakeEvent); }
+    if(result>=300 && result<=310) hoverTransparency=(result-300)*10;
+    else if(result>=100) { layout(); SetEvent(wakeEvent); }
     if(result==1) locked=!locked;
     if(result==2) { customPosition=0; anchor(); }
     if(result>=3 && result<=5) { InterlockedExchange(&interval,result==3?1000:result==4?2000:5000); SetEvent(wakeEvent); }
@@ -529,6 +572,7 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         free(catalog); saveInventory(); layout(); SetEvent(wakeEvent); return 0;
     }
     case WM_TIMER:
+        if(wp==2) { if(window && yieldingToBar && !pointerOverBarWidget()) refreshVisibility(); return 0; }
         maintainDisplay(); return 0;
     case WM_WTSSESSION_CHANGE:
         if(wp==WTS_SESSION_LOCK) InterlockedExchange(&sessionLocked,1);
@@ -548,10 +592,11 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         return TRUE;
     case WM_SETTINGCHANGE: case WM_THEMECHANGED: updateTheme(); if(window) InvalidateRect(window,NULL,FALSE); return 0;
     case WM_DISPLAYCHANGE: maintainDisplay(); return 0;
-    case WM_CONTEXTMENU: menu(); return 0;
+    case WM_CONTEXTMENU: menuOpen=1; menu(); menuOpen=0; return 0;
     case WM_LBUTTONDOWN:
         if(!locked) { RECT r; dragging=1; GetCursorPos(&dragStart); GetWindowRect(w,&r); windowStart.x=r.left; windowStart.y=r.top; SetCapture(w); } return 0;
     case WM_MOUSEMOVE:
+        if(w==window && locked && !menuOpen && pointerOverBarWidget()) refreshVisibility();
         if(dragging) { POINT p; GetCursorPos(&p); SetWindowPos(w,HWND_TOPMOST,windowStart.x+p.x-dragStart.x,windowStart.y+p.y-dragStart.y,0,0,SWP_NOSIZE|SWP_NOACTIVATE); } return 0;
     case WM_LBUTTONUP:
         if(dragging) { dragging=0; ReleaseCapture(); customPosition=1; saveSettings(); } return 0;
@@ -564,7 +609,7 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         return 0;
     case WM_DESTROY:
         if(w==window) {
-            window=NULL; dragging=0; InterlockedExchange(&hidden,1); SetEvent(wakeEvent);
+            KillTimer(controller,2); yieldingToBar=0; window=NULL; dragging=0; InterlockedExchange(&hidden,1); SetEvent(wakeEvent);
         }
         if(w==controller) {
             lifecycle(L"controller-destroy",0);
@@ -602,6 +647,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,LPWSTR args,int show) {
     width=px(258); rowHeight=px(21); height=rowHeight*count;
     normalFont=CreateFontW(-px(11),0,0,0,FW_MEDIUM,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
     numberFont=CreateFontW(-px(11),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
+    loadHoverTransparency();
     locked=GetPrivateProfileIntW(L"Settings",L"Locked",1,ini);
     customPosition=GetPrivateProfileIntW(L"Position",L"Custom",0,ini);
     interval=GetPrivateProfileIntW(L"Settings",L"Interval",1000,ini);
