@@ -1,5 +1,7 @@
 # AI Pulse
 
+**[⬇ AI Pulse 다운로드 (Windows x64 · AIPulse.exe)](https://github.com/rienha643/AIPulse/releases/latest/download/AIPulse.exe)**
+
 A compact native Windows taskbar widget for NVIDIA GPU load, VRAM, and system RAM. Built for keeping an eye on AI workloads such as ComfyUI without opening a full monitoring dashboard.
 
 AI 작업 중 GPU와 RAM을 한눈에 확인하는 작은 Windows 작업 표시줄 위젯입니다.
